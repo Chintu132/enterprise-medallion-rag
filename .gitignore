@@ -3,3 +3,7 @@
 __pycache__/
 *.py[cod]
 data/qdrant_local/
+data/bronze/
+data/silver/
+data/gold/
+dlq/
