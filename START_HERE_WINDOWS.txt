@@ -1,0 +1,29 @@
+ENTERPRISE MEDALLION-TO-RAG PIPELINE
+Windows PowerShell quick start
+
+1. Open PowerShell in this project folder.
+2. Run: .\setup.ps1
+3. Copy the environment file: Copy-Item .env.example .env
+4. Open .env in Notepad and set OPENAI_API_KEY if you want OpenAI answers and RAGAS evaluation. Keep the key private.
+5. Build Gold and the local Qdrant index:
+   .\.venv\Scripts\python.exe pipeline\gold_index.py
+6. Run the RAGAS evaluation. This requires OPENAI_API_KEY:
+   .\.venv\Scripts\python.exe eval\run_ragas.py
+7. The report is written to EVAL_REPORT.md.
+
+To start the app, use two PowerShell windows in the project folder.
+
+Window 1:
+   .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+Window 2:
+   .\.venv\Scripts\python.exe -m streamlit run ui\app.py
+
+Open http://localhost:8501 in your browser.
+
+Docker is optional. When the Qdrant server is unavailable, the project uses persistent embedded Qdrant storage in data\qdrant_local.
+
+The archive includes the generated raw, Bronze, Silver, Gold, and DLQ sample data. To regenerate all sample data and layers, run these commands before step 5:
+   .\.venv\Scripts\python.exe generate_data.py
+   .\.venv\Scripts\python.exe pipeline\bronze_ingest.py
+   .\.venv\Scripts\python.exe pipeline\silver_govern.py
