@@ -2,6 +2,14 @@
 
 A runnable portfolio project that ingests intentionally messy ERP/CRM records and synthetic multi-page vendor PDFs, validates contracts, redacts PII, publishes DuckDB Gold views, and indexes governed PDF chunks into Qdrant for hybrid retrieval. It includes a FastAPI query service, Streamlit dashboard, and a 15-question RAGAS evaluation.
 
+## Evaluation Results (RAGAS)
+- **Questions evaluated:** 15, model gpt-4o-mini
+- **Mean faithfulness:** 0.8398
+- **Mean context precision:** 0.9596
+- **Mean query latency:** 7,102.51 ms; median 6,702.28 ms
+- **Total estimated API cost:** $0.0268
+Source: `EVAL_REPORT.md`.
+
 ## Architecture
 
 ```mermaid
