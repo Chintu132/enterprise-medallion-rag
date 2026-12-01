@@ -185,6 +185,15 @@ def make_gold_views() -> None:
     print(f"Gold views created in {GOLD_DB}; Silver contains {silver_rows} valid rows.")
 
 
+def chunk_point_id(doc: dict[str, Any]) -> str:
+    # One fixed ID per PDF piece, made from the file hash, page and piece number.
+    # The same piece always gets the same ID, so uploading it again updates it.
+    point_hash = hashlib.sha256(
+        f"{doc['source_hash']}:{doc['page_number']}:{doc['chunk_number']}".encode("utf-8")
+    ).hexdigest()[:32]
+    return str(uuid.UUID(hex=point_hash))
+
+
 def ensure_collection(client: QdrantClient) -> None:
     existing = {item.name for item in client.get_collections().collections}
     if COLLECTION in existing:
@@ -194,6 +203,75 @@ def ensure_collection(client: QdrantClient) -> None:
         vectors_config={"dense": models.VectorParams(size=DENSE_DIMENSION, distance=models.Distance.COSINE)},
         sparse_vectors_config={"sparse": models.SparseVectorParams(index=models.SparseIndexParams(on_disk=False))},
     )
+
+
+def ensure_collection_keep(client: QdrantClient) -> None:
+    # Make the collection only if it is missing. Do not delete it.
+    # This is what makes a second run safe: old points stay put.
+    existing = {item.name for item in client.get_collections().collections}
+    if COLLECTION in existing:
+        return
+    client.create_collection(
+        collection_name=COLLECTION,
+        vectors_config={"dense": models.VectorParams(size=DENSE_DIMENSION, distance=models.Distance.COSINE)},
+        sparse_vectors_config={"sparse": models.SparseVectorParams(index=models.SparseIndexParams(on_disk=False))},
+    )
+
+
+def index_new_pdfs(skip_hashes: set[str] | None = None) -> int:
+    # Index only PDFs we have not loaded before. Return how many chunks we saved.
+    # If the collection is gone, index everything again, because the old points are gone too.
+    if not BRONZE_MANIFEST.exists():
+        raise FileNotFoundError(f"Bronze manifest not found: {BRONZE_MANIFEST}; run pipeline/bronze_ingest.py first")
+    import json
+
+    skip = set(skip_hashes) if skip_hashes else set()
+    manifest_rows = [json.loads(line) for line in BRONZE_MANIFEST.read_text(encoding="utf-8").splitlines() if line.strip()]
+    pdf_rows = [row for row in manifest_rows if row.get("source_type") == "pdf"]
+    if not pdf_rows:
+        raise FileNotFoundError("Bronze manifest contains no PDF documents; run generate_data.py and pipeline/bronze_ingest.py first")
+    client = connect_qdrant()
+    try:
+        existing = {item.name for item in client.get_collections().collections}
+        if COLLECTION not in existing:
+            new_rows = pdf_rows
+        else:
+            new_rows = [row for row in pdf_rows if row.get("source_hash") not in skip]
+        if not new_rows:
+            print("No new PDF files to index, Qdrant count stays the same.")
+            return 0
+        docs: list[dict[str, Any]] = []
+        for row in new_rows:
+            pdf_path = ROOT / row["bronze_file"]
+            if pdf_path.exists():
+                for chunk in document_chunks(pdf_path):
+                    chunk["source_hash"] = row["source_hash"]
+                    docs.append(chunk)
+        if not docs:
+            raise ValueError("New PDF files were present but produced no text chunks")
+        dense_vectors = embed_chunks([doc["text"] for doc in docs])
+        ensure_collection_keep(client)
+        points = []
+        for doc, dense in zip(docs, dense_vectors, strict=True):
+            points.append(models.PointStruct(
+                id=chunk_point_id(doc),
+                vector={"dense": dense, "sparse": sparse_vector(doc["text"])},
+                payload={
+                    "text": doc["text"],
+                    "source_file": doc["source_file"],
+                    "source_hash": doc["source_hash"],
+                    "page_number": doc["page_number"],
+                    "chunk_number": doc["chunk_number"],
+                    "table_count_on_page": doc["table_count_on_page"],
+                    "document_type": "vendor_invoice_contract",
+                    "embedding_model": EMBEDDING_MODEL if os.getenv("OPENAI_API_KEY", "").strip() else "local_feature_hashing",
+                },
+            ))
+        client.upload_points(collection_name=COLLECTION, points=points, batch_size=64, wait=True)
+        print(f"Indexed {len(points)} new hybrid PDF chunks into Qdrant collection '{COLLECTION}'.")
+        return len(points)
+    finally:
+        client.close()
 
 
 def connect_qdrant() -> QdrantClient:
@@ -235,13 +313,9 @@ def index_pdfs() -> None:
     try:
         ensure_collection(client)
         points = []
-        for index, (doc, dense) in enumerate(zip(docs, dense_vectors, strict=True)):
-            point_hash = hashlib.sha256(
-                f"{doc['source_hash']}:{doc['page_number']}:{doc['chunk_number']}".encode("utf-8")
-            ).hexdigest()[:32]
-            point_id = str(uuid.UUID(hex=point_hash))
+        for doc, dense in zip(docs, dense_vectors, strict=True):
             points.append(models.PointStruct(
-                id=point_id,
+                id=chunk_point_id(doc),
                 vector={"dense": dense, "sparse": sparse_vector(doc["text"])},
                 payload={
                     "text": doc["text"],
