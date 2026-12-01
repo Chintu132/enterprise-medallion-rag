@@ -60,6 +60,24 @@ def redact_value(value: Any) -> Any:
     return value
 
 
+def hide_name(value: Any, name: str) -> Any:
+    # Hide the customer name wherever it shows up, with the same marker Silver uses.
+    # Each part of the name is hidden too, because notes only use the first name.
+    if not isinstance(name, str) or not name:
+        return value
+    parts = [part for part in name.split() if len(part) >= 2]
+    if isinstance(value, str):
+        clean = value
+        for part in parts:
+            clean = clean.replace(part, "[REDACTED_NAME]")
+        return clean
+    if isinstance(value, list):
+        return [hide_name(item, name) for item in value]
+    if isinstance(value, dict):
+        return {key: hide_name(item, name) for key, item in value.items()}
+    return value
+
+
 def stable_id(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -103,14 +121,20 @@ def main() -> None:
             })
             valid_records.append(clean)
         except ValidationError as error:
+            # The raw record still has the plain customer name. Hide it the same way Silver does.
+            # The error text can carry the whole raw record too, so hide the name there as well.
+            name = raw.get("customer_name", "")
+            clean_record = redact_value(raw)
+            if isinstance(clean_record, dict):
+                clean_record["customer_name"] = "[REDACTED_NAME]"
             invalid_records.append({
                 "bronze_record_id": bronze_row.get("_bronze_record_id"),
                 "source_file": bronze_row.get("_source_file"),
                 "source_hash": bronze_row.get("_source_hash"),
                 "ingested_at": bronze_row.get("_ingested_at"),
                 "quarantined_at": processed_at,
-                "errors": redact_value(error.errors(include_url=False)),
-                "record": redact_value(raw),
+                "errors": hide_name(redact_value(error.errors(include_url=False)), name),
+                "record": hide_name(clean_record, name),
             })
 
     # Replace outputs on every full run so rerunning the pipeline is idempotent.
