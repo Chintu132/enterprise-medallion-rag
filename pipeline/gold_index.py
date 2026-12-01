@@ -275,9 +275,11 @@ def index_new_pdfs(skip_hashes: set[str] | None = None) -> int:
 
 
 def connect_qdrant() -> QdrantClient:
+    # Send the Cloud API key when it is set, or Cloud says no and we fall back to local.
     remote = None
     try:
-        remote = QdrantClient(url=QDRANT_URL, timeout=5)
+        api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
+        remote = QdrantClient(url=QDRANT_URL, api_key=api_key, timeout=5)
         remote.get_collections()
         print(f"Using Qdrant server at {QDRANT_URL}.")
         return remote
