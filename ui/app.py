@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -15,9 +16,47 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
 
+# Load the Ops helpers by file path, so the page works no matter where
+# Streamlit is started from. The helpers only read the logs, they do not
+# call the API or Qdrant.
+_ops_spec = importlib.util.spec_from_file_location("rag_ops", ROOT / "ui" / "ops.py")
+_ops = importlib.util.module_from_spec(_ops_spec)
+_ops_spec.loader.exec_module(_ops)
+
 st.set_page_config(page_title="Enterprise Medallion RAG", page_icon="📚", layout="wide")
 st.title("Enterprise Medallion-to-RAG Pipeline")
 st.caption("Pipeline health, PII governance, hybrid document retrieval, and per-query usage.")
+
+
+def show_ops_page() -> None:
+    # The Ops page: what the logs say about questions asked and refresh runs.
+    st.subheader("Ops")
+    data = _ops.load_ops_data()
+    stats = _ops.ops_stats(data["queries"])
+    if not data["queries"]:
+        st.info("No questions logged yet. Ask a question on the Ask page first.")
+    metric_columns = st.columns(4)
+    metric_columns[0].metric("Questions asked", f"{stats['total_questions']:,}")
+    metric_columns[1].metric("Typical speed (p50)", f"{stats['p50_ms']:.0f} ms")
+    metric_columns[2].metric("Slowest 5% (p95)", f"{stats['p95_ms']:.0f} ms")
+    metric_columns[3].metric("Errors", f"{stats['error_count']:,}")
+    cost_columns = st.columns(2)
+    cost_columns[0].metric("Total cost", f"${stats['total_cost_usd']:.8f}")
+    cost_columns[1].metric("Tokens per question", f"{stats['tokens_per_question']:.0f}")
+    st.subheader("Questions per day")
+    if stats["questions_per_day"]:
+        st.bar_chart(stats["questions_per_day"])
+    st.subheader("Last 10 refresh runs")
+    if data["refresh_runs"]:
+        st.dataframe(data["refresh_runs"], use_container_width=True)
+    else:
+        st.info("No refresh runs logged yet.")
+
+
+page = st.sidebar.radio("Page", ["Ask", "Ops"])
+if page == "Ops":
+    show_ops_page()
+    st.stop()
 
 
 def get_metrics() -> dict:
