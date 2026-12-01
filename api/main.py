@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
+import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import duckdb
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient, models
@@ -26,6 +30,16 @@ GOLD_DB = ROOT / "data" / "gold" / "gold.duckdb"
 BRONZE_JSONL = ROOT / "data" / "bronze" / "erp_crm_records.jsonl"
 BRONZE_MANIFEST = ROOT / "data" / "bronze" / "bronze_manifest.jsonl"
 DLQ_JSONL = ROOT / "dlq" / "invalid_records.jsonl"
+# The refresh job saves its runs in this same file, so /health and the
+# dashboard can read the last good refresh from one place.
+DATA_DIR = Path(os.getenv("DATA_DIR", str(ROOT / "data")))
+if not DATA_DIR.is_absolute():
+    DATA_DIR = ROOT / DATA_DIR
+RUNS_DB = DATA_DIR / "gold" / "refresh_runs.duckdb"
+# Hide the same personal details Silver hides, before a question is logged.
+SSN_PATTERN = re.compile(r"(?<!\d)(?:\d{3}-\d{2}-\d{4}|\d{9})(?!\d)")
+EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+PHONE_PATTERN = re.compile(r"(?<!\d)(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\d)")
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_LOCAL_PATH = ROOT / os.getenv("QDRANT_LOCAL_PATH", "data/qdrant_local")
 COLLECTION = os.getenv("QDRANT_COLLECTION", "enterprise_documents")
@@ -42,6 +56,107 @@ app = FastAPI(
     description="Hybrid search over governed vendor invoice and contract chunks in the Gold Qdrant collection.",
     version="1.0.0",
 )
+
+
+def make_log_row(request: Request, status: int, latency_ms: float, error: str | None) -> dict[str, Any]:
+    # One row for both the JSON log line and the query_log table.
+    # The full question is never saved, only its length and cleaned text.
+    state = request.state
+    return {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "request_id": getattr(state, "request_id", ""),
+        "path": request.url.path,
+        "status": status,
+        "latency_ms": round(latency_ms, 2),
+        "search_ms": round(getattr(state, "search_ms", 0.0), 2),
+        "llm_ms": round(getattr(state, "llm_ms", 0.0), 2),
+        "prompt_tokens": int(getattr(state, "prompt_tokens", 0)),
+        "answer_tokens": int(getattr(state, "answer_tokens", 0)),
+        "cost_usd": round(float(getattr(state, "cost_usd", 0.0)), 8),
+        "sources_count": int(getattr(state, "sources_count", 0)),
+        "error": error,
+        "question_length": int(getattr(state, "question_length", 0)),
+        "question_redacted": getattr(state, "question_redacted", None),
+    }
+
+
+def save_query_log(row: dict[str, Any]) -> None:
+    # Save the same fields as the JSON log line, so the dashboard can read them.
+    # A logging failure must never break the answer, so errors are only printed.
+    try:
+        RUNS_DB.parent.mkdir(parents=True, exist_ok=True)
+        with duckdb.connect(str(RUNS_DB)) as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS query_log (
+                    request_id VARCHAR PRIMARY KEY,
+                    time TIMESTAMPTZ NOT NULL,
+                    path VARCHAR NOT NULL,
+                    status INTEGER NOT NULL,
+                    latency_ms DOUBLE NOT NULL,
+                    search_ms DOUBLE NOT NULL,
+                    llm_ms DOUBLE NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    answer_tokens INTEGER NOT NULL,
+                    cost_usd DOUBLE NOT NULL,
+                    sources_count INTEGER NOT NULL,
+                    error_message VARCHAR,
+                    question_length INTEGER NOT NULL,
+                    question_redacted VARCHAR
+                )
+            """)
+            connection.execute(
+                "INSERT OR IGNORE INTO query_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["request_id"], row["time"], row["path"], row["status"],
+                    row["latency_ms"], row["search_ms"], row["llm_ms"],
+                    row["prompt_tokens"], row["answer_tokens"], row["cost_usd"],
+                    row["sources_count"], row["error"], row["question_length"],
+                    row["question_redacted"],
+                ),
+            )
+    except Exception as error:
+        print(f"Could not save query_log row: {error}", flush=True)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    # Give every request an ID, time it, then print one JSON line for it.
+    request.state.request_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    response = None
+    try:
+        response = await call_next(request)
+        return response
+    finally:
+        latency_ms = (time.perf_counter() - started) * 1_000
+        status = response.status_code if response is not None else 500
+        error = getattr(request.state, "error_message", None)
+        if error is None and status >= 400:
+            error = f"request failed with status {status}"
+        row = make_log_row(request, status, latency_ms, error)
+        print(json.dumps(row), flush=True)
+        if request.url.path == "/query":
+            save_query_log(row)
+        if response is not None:
+            response.headers["X-Request-ID"] = request.state.request_id
+
+
+def last_good_refresh() -> str | None:
+    # The time the last good refresh finished, or None if there is no good run yet.
+    if not RUNS_DB.exists():
+        return None
+    try:
+        with duckdb.connect(str(RUNS_DB), read_only=True) as connection:
+            row = connection.execute(
+                "SELECT finished_at FROM refresh_runs WHERE status = 'succeeded' "
+                "ORDER BY finished_at DESC LIMIT 1"
+            ).fetchone()
+            if not row or row[0] is None:
+                return None
+            # DuckDB returns a datetime here, keep the same ISO shape as the log.
+            return row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0])
+    except Exception:
+        return None
 
 
 class QueryRequest(BaseModel):
@@ -105,10 +220,20 @@ def make_query_vector(query: str) -> tuple[list[float], int]:
     return result.data[0].embedding, int(result.usage.total_tokens if result.usage else 0)
 
 
+def hide_personal_info(text: str) -> str:
+    # Hide emails, SSNs and phone numbers. Names cannot be found safely
+    # with a pattern, so we only log the length and this cleaned text.
+    text = SSN_PATTERN.sub("[REDACTED_SSN]", text)
+    text = EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
+    return PHONE_PATTERN.sub("[REDACTED_PHONE]", text)
+
+
 def connect_qdrant() -> QdrantClient:
+    # Send the Cloud API key when it is set, or Cloud says no and we fall back to local.
     remote = None
     try:
-        remote = QdrantClient(url=QDRANT_URL, timeout=5)
+        api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
+        remote = QdrantClient(url=QDRANT_URL, api_key=api_key, timeout=5)
         remote.get_collections()
         return remote
     except Exception:
@@ -187,20 +312,59 @@ def generate_answer(query: str, hits: list[dict[str, Any]]) -> tuple[str, int, i
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "service": "enterprise-medallion-rag"}
+def health() -> JSONResponse:
+    # Check that Qdrant answers, and show when the last good refresh finished.
+    qdrant_ok = False
+    qdrant_error = None
+    points_count = None
+    try:
+        client = connect_qdrant()
+        try:
+            client.get_collections()
+            qdrant_ok = True
+            try:
+                points_count = int(client.count(COLLECTION).count)
+            except Exception:
+                points_count = None
+        finally:
+            client.close()
+    except Exception as error:
+        qdrant_error = str(error)
+    body: dict[str, Any] = {
+        "status": "ok" if qdrant_ok else "degraded",
+        "service": "enterprise-medallion-rag",
+        "qdrant_ok": qdrant_ok,
+        "qdrant_collection": COLLECTION,
+        "qdrant_points": points_count,
+        "last_refresh_at": last_good_refresh(),
+    }
+    if qdrant_error is not None:
+        body["qdrant_error"] = qdrant_error
+    return JSONResponse(status_code=200 if qdrant_ok else 503, content=body)
 
 
 @app.post("/query", response_model=QueryResponse)
-def query_endpoint(request: QueryRequest) -> QueryResponse:
+def query_endpoint(request: QueryRequest, http_request: Request) -> QueryResponse:
+    # Time the search and the answer separately, so the log shows both.
+    http_request.state.question_length = len(request.query)
+    http_request.state.question_redacted = hide_personal_info(request.query)
     started = time.perf_counter()
     try:
+        search_started = time.perf_counter()
         hits, embedding_tokens = search_gold(request.query, request.top_k)
+        http_request.state.search_ms = (time.perf_counter() - search_started) * 1_000
+        llm_started = time.perf_counter()
         answer, input_tokens, output_tokens, chat_cost = generate_answer(request.query, hits)
+        http_request.state.llm_ms = (time.perf_counter() - llm_started) * 1_000
     except Exception as error:
+        http_request.state.error_message = str(error)
         raise HTTPException(status_code=503, detail=f"Gold RAG query failed: {error}") from error
     embedding_cost = embedding_tokens * EMBEDDING_COST_PER_1M / 1_000_000
     elapsed_ms = (time.perf_counter() - started) * 1_000
+    http_request.state.prompt_tokens = input_tokens
+    http_request.state.answer_tokens = output_tokens
+    http_request.state.cost_usd = chat_cost + embedding_cost
+    http_request.state.sources_count = len(hits)
     sources = [SourceChunk(**hit) for hit in hits]
     return QueryResponse(
         query=request.query,
